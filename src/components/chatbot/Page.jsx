@@ -9,13 +9,7 @@ import mobChat from "../../assets/mobchat.jpg"
 import { RiRobot3Fill } from "react-icons/ri";
 import { Dialog } from '@headlessui/react';
 import ChatHeader from "./ChatHeader"
-/*
-  Fixed behavior summary:
-   - Deduplicate identical consecutive bot/user messages (prevents repeated "Are you looking for medical insurance?")
-   - Delay showing options until after the bot's typing-animation / question is shown
-   - Replace the 3-line upload-progress messages with a single "slideshow" bubble that fades between "Uploading File" → "Reading..." → "Processing"
-   - When the OCR returns missing fields, ask a direct Yes/No question like "Do you have any family sponsor?" and present Yes/No options instead of showing the "Some fields are missing..." message or the "Please provide:" input UI
-*/
+import { Package, Zap, DollarSign, Check, Sparkles, Award } from 'lucide-react';
 
 function Button({ children, onClick, className = "", variant = "default", size = "md", ...props }) {
   const base = "inline-flex items-center justify-center transition-all duration-200 hover:scale-105"
@@ -97,7 +91,14 @@ export default function InsuranceFlowPage() {
   // Chat / flow state
   const [messages, setMessages] = useState([])
   const [options, setOptions] = useState([])
-  const [sessionId, setSessionId] = useState(() => localStorage.getItem("insurance_session_id") || null)
+  const [sessionId, setSessionId] = useState(() => {
+    const savedSession = localStorage.getItem("insurance_session_id");
+    if (savedSession) {
+      console.log("📁 Restored session from localStorage:", savedSession);
+    }
+    return savedSession || null;
+  });
+
   const [isProcessing, setIsProcessing] = useState(false)
   const [currentStep, setCurrentStep] = useState("start")
   const [emiratesRecord, setEmiratesRecord] = useState(null)
@@ -127,6 +128,24 @@ export default function InsuranceFlowPage() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isVerified, setIsVerified] = useState('')
   const [authError, setAuthError] = useState('');
+  const [products, setProducts] = useState([]);
+  const [selectedProduct, setSelectedProduct] = useState(null);
+
+  const getIcon = (index) => {
+    const icons = [Award, Sparkles, Zap, Package];
+    const Icon = icons[index % icons.length];
+    return <Icon className="w-4 h-4" />;
+  };
+
+
+  // Store session ID more reliably
+  const storeSessionId = (newSessionId) => {
+    if (newSessionId && newSessionId !== sessionId) {
+      console.log("💾 Storing new session ID:", newSessionId);
+      localStorage.setItem("insurance_session_id", newSessionId);
+      setSessionId(newSessionId);
+    }
+  };
 
   useEffect(() => {
     // Don't check authentication immediately on page load
@@ -162,6 +181,57 @@ export default function InsuranceFlowPage() {
     setIsLoginModalOpen(true);
   }
 };
+
+// Session recovery function
+const recoverSession = async () => {
+  if (!sessionId) return null;
+  
+  try {
+    console.log("🔍 Attempting session recovery for:", sessionId);
+    const response = await fetch("/api/get-session/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+    
+    if (response.ok) {
+      const data = await response.json();
+      console.log("✅ Session recovered:", data);
+      return data;
+    } else {
+      console.log("❌ Session not found, creating new one");
+      return null;
+    }
+  } catch (error) {
+    console.error("❌ Session recovery failed:", error);
+    return null;
+  }
+};
+
+
+useEffect(() => {
+  const initializeSession = async () => {
+    if (sessionId) {
+      const recovered = await recoverSession();
+      if (recovered && recovered.chat_session) {
+        setCurrentStep(recovered.chat_session.step || "start");
+        if (recovered.emirates_record) {
+          setEmiratesRecord(recovered.emirates_record);
+          setRecordId(recovered.emirates_record.id);
+        }
+        // Don't restart the flow if we have a valid session
+        return;
+      }
+    }
+    
+    // Only start fresh if no valid session exists
+    console.log("🚀 Starting new session flow");
+    setShowTyping(true);
+    sendChatToBackend("", true);
+  };
+
+  initializeSession();
+}, []);
 
 
 
@@ -263,59 +333,72 @@ useEffect(() => {
   // Core: send a user text to insurance-chat endpoint
   async function sendChatToBackend(user_text = "", createIfMissing = false) {
     try {
-      // hide previous quick options while fetching and showing typing
-      setOptions([])
+      // 🧩 If user is currently answering a missing field question, save it directly
+      if (missingFieldInputMode && missingFieldsQueue.length > 0) {
+        const currentField = missingFieldsQueue[0];
+        await handleSaveMissingField(currentField, user_text);
+        return;
+      }
 
-      const payload = { user_text, session_id: sessionId }
+      // hide previous quick options while fetching and showing typing
+      setShowTyping(true);
+      setOptions([]);
+
+      const payload = { user_text, session_id: sessionId };
       const res = await fetch("/api/insurance-chat/", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
-      })
-      const data = await res.json()
+      });
+      const data = await res.json();
+
       // backend returns reply, options, session_id
       if (data.session_id) {
-        localStorage.setItem("insurance_session_id", data.session_id)
-        setSessionId(data.session_id)
+        localStorage.setItem("insurance_session_id", data.session_id);
+        setSessionId(data.session_id);
       }
 
       // If backend provided a reply (bot text), show it with typing and delay the options until typing completes
       if (data.reply) {
-        // send bot reply with typing animation
-        pushMessage(data.reply, "bot")
+        setShowTyping(false);
+        pushMessage(data.reply, "bot");
 
-        // delay setting options until after the typing animation (2000ms)
+        // delay showing quick options for a smooth feel
         setTimeout(() => {
-          setOptions(data.options || [])
-        }, 2000)
+          setOptions(data.options || []);
+        }, 2000);
       } else {
-        // if no reply text, set options immediately
-        setOptions(data.options || [])
+        setShowTyping(false);
+        setOptions(data.options || []);
       }
 
       if (data.session_id) {
-        // store session id locally (again, harmless)
-        localStorage.setItem("insurance_session_id", data.session_id)
-        setSessionId(data.session_id)
+        localStorage.setItem("insurance_session_id", data.session_id);
+        setSessionId(data.session_id);
       }
 
       // set step (best-effort)
-      if (data.step) setCurrentStep(data.step)
-      else {
+      if (data.step) {
+        setCurrentStep(data.step);
+      } else {
         // derive step changes from known replies
         if (
           data.reply &&
-          data.reply.toLowerCase().includes("please upload the insured person's valid emirates id front")
+          data.reply
+            .toLowerCase()
+            .includes("please upload the insured person's valid emirates id front")
         ) {
-          setCurrentStep("awaiting_id_frontside")
-        } else if (data.reply && data.reply.toLowerCase().includes("please upload the back side")) {
-          setCurrentStep("awaiting_id_backside")
+          setCurrentStep("awaiting_id_frontside");
         }
+        // else if (data.reply && data.reply.toLowerCase().includes("please upload the back side")) {
+        //   setCurrentStep("awaiting_id_backside");
+        // }
       }
     } catch (err) {
-      console.error("sendChatToBackend error", err)
+      console.error("sendChatToBackend error", err);
     }
   }
+
 
   // option click (Yes/No, Employee/Depender, salary choices etc.)
   const handleOptionClick = (opt) => {
@@ -353,105 +436,128 @@ useEffect(() => {
     }
   };
 
-
-  // ---------- File upload handling ----------
-  // Unified uploader for front/back
   // ---------- File upload handling ----------
   async function handleFileUpload(file, side = null) {
     if (!file || !sessionId) {
-      pushMessage("Upload failed: missing file or session.", "bot")
-      return
+      pushMessage("Upload failed: missing file or session.", "bot");
+      return;
     }
 
-    setIsProcessing(true)
+    setIsProcessing(true);
+    pushMessage("Uploading Emirates ID...", "user");
 
-    // Add a user message about the upload
-    pushMessage(`Uploading Emirates ID...`, "user")
+    fileProgressTimeoutsRef.current.forEach((t) => clearTimeout(t));
+    fileProgressTimeoutsRef.current = [];
 
-    // Show processing indicator (slideshow style)
-    fileProgressTimeoutsRef.current.forEach((t) => clearTimeout(t))
-    fileProgressTimeoutsRef.current = []
+    setFileProcessingLabel("Uploading File");
+    const t1 = setTimeout(() => setFileProcessingLabel("Reading..."), 1600);
+    const t2 = setTimeout(() => setFileProcessingLabel("Processing..."), 3200);
+    fileProgressTimeoutsRef.current.push(t1, t2);
 
-    setFileProcessingLabel("Uploading File")
-    const t1 = setTimeout(() => setFileProcessingLabel("Reading..."), 1600)
-    const t2 = setTimeout(() => setFileProcessingLabel("Processing..."), 3200)
-    fileProgressTimeoutsRef.current.push(t1, t2)
+    const form = new FormData();
+    form.append("file", file);
+    form.append("session_id", sessionId);
 
-    const form = new FormData()
-    form.append("file", file)
-    form.append("session_id", sessionId)
-
-    // AbortController for real timeout
-    const controller = new AbortController()
-    const TIMEOUT_MS = 45000 // 45s abort timeout
-    const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS)
+    const controller = new AbortController();
+    const TIMEOUT_MS = 45000;
+    const timeoutId = setTimeout(() => controller.abort(), TIMEOUT_MS);
 
     try {
-      // Await response directly (no artificial 5s wait)
       const raw = await fetch("/api/emirates-id/", {
         method: "POST",
         body: form,
         signal: controller.signal,
-      })
+      });
 
       if (!raw.ok) {
-        const text = await raw.text().catch(() => "")
-        pushMessage("Server failed to process file: " + (text || raw.statusText || raw.status), "bot")
-        console.error("HTTP error while uploading file:", raw.status, text)
-        return
+        const text = await raw.text().catch(() => "");
+        pushMessage(
+          "Server failed to process file: " + (text || raw.statusText || raw.status),
+          "bot"
+        );
+        console.error("HTTP error while uploading file:", raw.status, text);
+        return;
       }
 
-      const res = await raw.json()
+      const res = await raw.json();
 
       if (res.error) {
-        pushMessage("Server failed to process file: " + res.error, "bot")
-        console.error(res.error)
-      } else {
-        if (res.id) setRecordId(res.id)
-
-        if (res.fields && Object.keys(res.fields).length > 0) {
-          const displayFields = { ...res.fields }
-          delete displayFields.sex
-          delete displayFields.address
-
-          const formattedData = formatEmiratesData(displayFields)
-          pushMessage("✅ Upload Completed! Here's what I found:\n\n" + formattedData, "bot")
-        }
-
-        setEmiratesRecord((prev) => ({ ...(prev || {}), ...(res.fields || {}) }))
-
-        if (res.needs_sponsor_name) {
-          pushMessage("Do you have any family sponsor?", "bot")
-          setTimeout(() => setOptions(["Yes", "No"]), 2000)
-        } else if (res.missing_fields && res.missing_fields.length > 0) {
-          setMissingFieldsQueue(res.missing_fields)
-          setMissingFieldInputMode(false)
-
-          const firstField = res.missing_fields[0]
-          const pretty = firstField.replace(/_/g, " ")
-          pushMessage(`Do you have any ${pretty}?`, "bot")
-          setTimeout(() => setOptions(["Yes", "No"]), 2000)
-        } else {
-          setCurrentStep("complete")
-          pushMessage("Emirates ID processed successfully. You can now chat with me freely.", "bot")
-        }
+        pushMessage("Server failed to process file: " + res.error, "bot");
+        console.error(res.error);
+        return;
       }
+
+      // ✅ Store record ID
+      if (res.id) setRecordId(res.id);
+
+      // ✅ Display extracted fields
+      if (res.fields && Object.keys(res.fields).length > 0) {
+        const displayFields = { ...res.fields };
+        delete displayFields.sex;
+        delete displayFields.address;
+
+        const formattedData = formatEmiratesData(displayFields);
+        pushMessage("✅ Upload Completed! Here's what I found:\n\n" + formattedData, "bot");
+      }
+
+      setEmiratesRecord((prev) => ({ ...(prev || {}), ...(res.fields || {}) }));
+
+      // ✅ Don’t show products immediately
+      setProducts([]);
+
+      // ✅ Handle mobile first
+      if (res.ask_mobile) {
+        pushMessage("Please enter your mobile number.", "bot");
+        setMissingFieldsQueue(["mobile"]);
+        setMissingFieldInputMode(true);
+        setCurrentMissingValue("");
+        return;
+      }
+
+      // ✅ Handle missing fields (if any)
+      if (res.missing_fields && res.missing_fields.length > 0) {
+        const nextMissing = res.missing_fields[0];
+        const pretty = nextMissing.replace(/_/g, " ");
+        pushMessage(`Please provide your ${pretty}.`, "bot");
+        setMissingFieldsQueue(res.missing_fields);
+        setMissingFieldInputMode(true);
+        return;
+      }
+
+      // ✅ Handle products only after all info complete
+      if (res.products && res.products.length > 0) {
+        const lines = res.products.map(
+          (p, i) => `${i + 1}. ${p.name} — ${p.price} (${p.plan})`
+        );
+        pushMessage(
+          "Based on your Emirates ID and salary, here are the available products:\n\n" +
+            lines.join("\n"),
+          "bot"
+        );
+        setProducts(res.products);
+        setCurrentStep("complete");
+        return;
+      }
+
+      // ✅ Handle optional message
+      if (res.message) pushMessage(res.message, "bot");
+
+      pushMessage("Emirates ID processed successfully.", "bot");
     } catch (err) {
-      console.error("upload error", err)
+      console.error("upload error", err);
       if (err.name === "AbortError") {
-        pushMessage("File processing timed out. Please try again.", "bot")
+        pushMessage("File processing timed out. Please try again.", "bot");
       } else {
-        pushMessage("File upload failed. Try again.", "bot")
+        pushMessage("File upload failed. Try again.", "bot");
       }
     } finally {
-      clearTimeout(timeoutId)
-      fileProgressTimeoutsRef.current.forEach((t) => clearTimeout(t))
-      fileProgressTimeoutsRef.current = []
-      setFileProcessingLabel("")
-      setIsProcessing(false)
+      clearTimeout(timeoutId);
+      fileProgressTimeoutsRef.current.forEach((t) => clearTimeout(t));
+      fileProgressTimeoutsRef.current = [];
+      setFileProcessingLabel("");
+      setIsProcessing(false);
     }
   }
-
 
   const onFileChange = (e) => {
     const f = e.target.files?.[0]
@@ -460,34 +566,146 @@ useEffect(() => {
   }
 
   // Called when we must persist a missing field (one-by-one)
-  const handleSaveMissingField = async (fieldName, value) => {
-    if (!recordId) {
-      pushMessage("Record id missing; cannot save field.", "bot")
-      return
-    }
+  // Called when we must persist a missing field (one-by-one)
+  async function handleSaveMissingField(fieldName, value) {
     try {
-      const payload = { id: recordId, field: fieldName, value }
-      const res = await fetch("/api/emirates-id/update/", {
+      // Special-case mobile -> goes to ChatSession via /api/save-mobile/
+      if (fieldName === "mobile") {
+        const res = await fetch("/api/save-mobile/", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: sessionId, mobile: value }),
+        });
+        const data = await res.json();
+
+        if (!res.ok) {
+          throw new Error(data.error || "Failed to save mobile");
+        }
+
+        pushMessage(`Thanks! I've updated your mobile number to ${data?.message?.match(/\+971\d+/)?.[0] || value}.`, "bot");
+
+        // ✅ NEW: Check if products are returned after mobile save
+        if (data.products && data.products.length > 0) {
+          const lines = data.products.map((p, i) => `${i + 1}. ${p.name} — ${p.price} (${p.plan})`);
+          pushMessage(
+            "These are the available products. Please choose the right one for you:\n\n" + lines.join("\n"),
+            "bot"
+          );
+          setProducts(data.products);
+          setMissingFieldsQueue([]);
+          setMissingFieldInputMode(false);
+          setCurrentStep("complete");
+          return;
+        }
+
+        // Move to next missing field in your local queue, if any
+        const [, ...rest] = missingFieldsQueue;
+        if (rest.length > 0) {
+          setMissingFieldsQueue(rest);
+          const pretty = rest[0].replace(/_/g, " ");
+          pushMessage(`Please provide your ${pretty}.`, "bot");
+          setMissingFieldInputMode(true);
+        } else {
+          setMissingFieldInputMode(false);
+          // ✅ NEW: If no more missing fields, trigger products display
+          await fetchProductsAfterMobileSave();
+        }
+        return;
+      }
+
+      // Everything else -> use /api/save-missing-field/ (expects record_id + field_name)
+      const res = await fetch(`/api/save-missing-field/`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      })
-      const data = await res.json()
-      if (data.ok) {
-        // remove field from queue
-        setMissingFieldsQueue((q) => q.filter((f) => f !== fieldName))
-        setEmiratesRecord((r) => ({ ...(r || {}), [fieldName]: value }))
-        pushMessage(data.message || `${fieldName} saved.`, "bot")
+        body: JSON.stringify({ record_id: recordId, field_name: fieldName, value }),
+      });
 
-        // If more missing, continue asking automatically (kept as-is)
+      const data = await res.json();
+
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to save field");
+      }
+
+      pushMessage(`Thanks! I've updated your ${fieldName.replace(/_/g, " ")}.`, "bot");
+
+      // If backend guides us to the next field, follow it
+      if (data.next_missing_field) {
+        const pretty = data.next_missing_field.replace(/_/g, " ");
+        pushMessage(`Please provide your ${pretty}.`, "bot");
+        setMissingFieldsQueue([data.next_missing_field]);
+        setMissingFieldInputMode(true);
+        return;
+      }
+
+      // If backend says we're done, show products (if any)
+      if (data.products && data.products.length > 0) {
+        const lines = data.products.map((p, i) => `${i + 1}. ${p.name} — ${p.price} (${p.plan})`);
+        pushMessage(
+          "These are the available products. Please choose the right one for you:\n\n" + lines.join("\n"),
+          "bot"
+        );
+        setProducts(data.products);
+        setMissingFieldsQueue([]);
+        setMissingFieldInputMode(false);
+        setCurrentStep("complete");
+        return;
+      }
+
+      // Otherwise, pop locally to continue with the next missing field
+      const [, ...rest] = missingFieldsQueue;
+      if (rest.length > 0) {
+        setMissingFieldsQueue(rest);
+        const pretty = rest[0].replace(/_/g, " ");
+        pushMessage(`Please provide your ${pretty}.`, "bot");
+        setMissingFieldInputMode(true);
       } else {
-        pushMessage("Save failed: " + (data.error || "unknown error"), "bot")
+        pushMessage("All missing fields updated successfully.", "bot");
+        setMissingFieldInputMode(false);
       }
     } catch (err) {
-      console.error("save missing field", err)
-      pushMessage("Save failed: network error", "bot")
+      console.error("saveMissingField error", err);
+      pushMessage("Failed to save field, please try again.", "bot");
     }
   }
+
+// ✅ ADD THIS NEW FUNCTION to Page.jsx (add it after the handleSaveMissingField function)
+async function fetchProductsAfterMobileSave() {
+  try {
+    setShowTyping(true);
+    
+    // Call the insurance-chat endpoint to continue the flow and get products
+    const response = await fetch("/api/insurance-chat/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ 
+        session_id: sessionId,
+        user_text: "continue" 
+      }),
+    });
+
+    const data = await response.json();
+    setShowTyping(false);
+
+    if (data.products && data.products.length > 0) {
+      const lines = data.products.map((p, i) => `${i + 1}. ${p.name} — ${p.price} (${p.plan})`);
+      pushMessage(
+        "Based on your Emirates ID and salary, here are the available products:\n\n" + lines.join("\n"),
+        "bot"
+      );
+      setProducts(data.products);
+      setCurrentStep("complete");
+    } else if (data.reply) {
+      // If there's a regular reply, show it
+      pushMessage(data.reply, "bot");
+      setOptions(data.options || []);
+    }
+  } catch (error) {
+    console.error("Error fetching products:", error);
+    setShowTyping(false);
+    pushMessage("Sorry, there was an error fetching available products.", "bot");
+  }
+}
+
 
   // ---------- Voice recording (transcribe) ----------
   const startRecording = async () => {
@@ -548,13 +766,23 @@ useEffect(() => {
     }
   }
 
-  // Handle sending message
-  const handleSendMessage = () => {
-    if (!messageInput.trim()) return
-    pushMessage(messageInput, "user")
-    sendChatToBackend(messageInput)
-    setMessageInput("")
-  }
+  const handleSendMessage = async () => {
+    if (!messageInput.trim()) return;
+    const text = messageInput.trim();
+    pushMessage(text, "user");
+    setMessageInput("");
+
+    // ✅ If we're waiting for a missing field value (like mobile or DOB)
+    if (missingFieldsQueue && missingFieldsQueue.length > 0) {
+      const field = missingFieldsQueue[0];
+      await handleSaveMissingField(field, text);
+      return;
+    }
+
+    // ✅ Otherwise, continue normal chat flow
+    sendChatToBackend(text);
+  };
+
 
   // Handle key press in textarea
   const handleKeyPress = (e) => {
@@ -655,52 +883,47 @@ const loadChatHistory = async () => {
   }
 
 
-  // Render the missing-fields queue input (only if the flow requests direct text input)
-  const renderMissingFieldInput = () => {
-    if (!missingFieldInputMode) return null
-    if (!missingFieldsQueue || missingFieldsQueue.length === 0) return null
-    const nextField = missingFieldsQueue[0]
-    return (
-      <motion.div
-        initial={{ opacity: 0, y: 20 }}
-        animate={{ opacity: 1, y: 0 }}
-        className="p-4 bg-gradient-to-r from-amber-50 to-orange-50 rounded-xl border border-amber-200 shadow-sm mt-4"
-      >
-        <div className="text-sm font-medium mb-3 text-amber-800">
-          Please provide: <span className="font-semibold">{nextField}</span>
-        </div>
-        <input
-          value={currentMissingValue}
-          onChange={(e) => setCurrentMissingValue(e.target.value)}
-          placeholder={`Enter ${nextField}`}
-          className="w-full rounded-lg p-3 border border-amber-200 focus:border-amber-400 focus:ring-2 focus:ring-amber-200 transition-all"
-        />
-        <div className="mt-3 flex space-x-2">
-          <Button
-            variant="primary"
-            onClick={() => {
-              if (!currentMissingValue.trim()) return pushMessage("Please enter a value.", "bot")
-              handleSaveMissingField(nextField, currentMissingValue.trim())
-              setCurrentMissingValue("")
-            }}
-          >
-            Save
-          </Button>
-          <Button
-            variant="ghost"
-            onClick={() => {
-              // skip field
-              setMissingFieldsQueue((q) => q.slice(1))
-              setCurrentMissingValue("")
-              pushMessage(`${nextField} skipped.`, "user")
-            }}
-          >
-            Skip
-          </Button>
-        </div>
-      </motion.div>
-    )
-  }
+  const handleProductClick = (product) => {
+    setSelectedProduct(product);
+
+    // ✅ HIDE PRODUCTS AFTER SELECTION - ADD THIS LINE
+    setProducts([]);
+
+    pushMessage(`Selected: ${product.name} (${product.plan})`, "user");
+
+    console.log("🖱️ Product clicked:", product);
+
+    let detailsMessage = `🎯 ${product.name} - ${product.plan}\n\n`;
+    detailsMessage += `💰 Price: ${product.price} AED\n`;
+    detailsMessage += `📊 Coverage: Basic Medical Insurance\n\n`;
+
+    // ✅ IMPROVED URL CHECK - more robust
+    const hasValidUrl = product.url &&
+      product.url !== "undefined" &&
+      product.url !== "null" &&
+      (product.url.startsWith('http') || product.url.startsWith('https'));
+
+    if (hasValidUrl) {
+      detailsMessage += `🔗 Plan Details & Application:\n`;
+      detailsMessage += `${product.url}\n\n`;
+      detailsMessage += `💡 Click the link above to view full details and start your application.`;
+    } else {
+      // If no URL, provide alternative contact information
+      detailsMessage += `🔗 Application Link: Not available\n\n`;
+      detailsMessage += `📞 Contact Us: +971-4-123-4567\n`;
+      detailsMessage += `📧 Email: applications@gia-insurance-provider.com\n\n`;
+      detailsMessage += `Please contact our team directly to apply for this plan.`;
+
+      // Debug info
+      console.warn("❌ No valid URL found for product:", {
+        name: product.name,
+        url: product.url,
+        urlType: typeof product.url
+      });
+    }
+
+    pushMessage(detailsMessage, "bot");
+  };
 
   return (
     <div className="flex flex-col h-screen bg-gradient-to-br from-slate-50 to-blue-50">
@@ -753,7 +976,7 @@ const loadChatHistory = async () => {
             )}
           </AnimatePresence>
 
-          {messages.map((m, index) => (
+          {/* {messages.map((m, index) => (
             <motion.div
               key={m.id}
               initial={{ opacity: 0, y: 20, scale: 0.95 }}
@@ -771,24 +994,54 @@ const loadChatHistory = async () => {
                 <pre className="whitespace-pre-wrap text-sm font-medium">{m.text}</pre>
               </div>
             </motion.div>
-          ))}
+          ))} */}
 
-          {/* File upload single-slideshow progress bubble (fades between labels) */}
-          {/* <AnimatePresence>
-            {fileProcessingLabel && (
-              <motion.div
-                key={fileProcessingLabel}
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -10 }}
-                className="flex relative justify-start"
+          {messages.map((m, index) => (
+            <motion.div
+              key={m.id}
+              initial={{ opacity: 0, y: 20, scale: 0.95 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              transition={{ delay: index * 0.03 }}
+              className={`flex relative ${m.from === "user" ? "justify-end" : "justify-start"}`}
+            >
+              <div
+                className={`max-w-xs lg:max-w-md px-4 py-3 rounded-2xl shadow-lg ${m.from === "user"
+                    ? "bg-gradient-to-r from-gray-100 to-white text-black border border-[#fff] ml-auto"
+                    : "bg-gradient-to-r from-[#B99A4F] to-[#1d375f] text-white border border-[#fff] mr-auto"
+                  }`}
               >
-                <div className="max-w-xs lg:max-w-md px-4 py-3 rounded-2xl shadow-lg bg-gradient-to-r from-gray-700 to-[#1d375f] text-white border border-[#fff] mr-auto">
-                  <span className="whitespace-pre-wrap text-sm font-medium">{fileProcessingLabel}</span>
+                {/* ✅ FIXED: Render URLs as clickable links */}
+                <div className="whitespace-pre-wrap text-sm font-medium">
+                  {m.text.split('\n').map((line, i) => {
+                    // Check if line contains a URL
+                    const urlMatch = line.match(/(https?:\/\/[^\s]+)/);
+                    if (urlMatch) {
+                      const url = urlMatch[1];
+                      const beforeUrl = line.split(url)[0];
+                      const afterUrl = line.split(url)[1];
+
+                      return (
+                        <div key={i}>
+                          {beforeUrl}
+                          <a
+                            href={url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-blue-300 underline hover:text-blue-200 transition-colors"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {url}
+                          </a>
+                          {afterUrl}
+                        </div>
+                      );
+                    }
+                    return <div key={i}>{line}</div>;
+                  })}
                 </div>
-              </motion.div>
-            )}
-          </AnimatePresence> */}
+              </div>
+            </motion.div>
+          ))}
 
           <AnimatePresence>
             {fileProcessingLabel && (
@@ -813,9 +1066,6 @@ const loadChatHistory = async () => {
 
           {showTyping && <TypingIndicator />}
 
-          {/* Missing Fields Input (only shown when explicit text entry mode is enabled) */}
-          {renderMissingFieldInput()}
-
           {/* Quick Options */}
           {options && options.length > 0 && (
             <motion.div
@@ -837,11 +1087,63 @@ const loadChatHistory = async () => {
             </motion.div>
           )}
 
+          {products && products.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {products.map((p, i) => (
+                <div
+                  key={i}
+                  onClick={() => handleProductClick(p)}
+                  className="group relative overflow-hidden rounded-xl bg-gradient-to-br from-[#B99A4F] via-[#8B7355] to-[#1d375f] p-[1px] hover:scale-[1.02] transition-all duration-300 shadow-lg cursor-pointer"
+                  style={{
+                    animation: `slideIn 0.4s ease-out ${i * 0.1}s both`
+                  }}
+                >
+                  {/* Shimmer effect */}
+                  <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/30 to-transparent -translate-x-full group-hover:translate-x-full transition-transform duration-700" />
+
+                  {/* Card content */}
+                  <div className="relative bg-[#f4f2f2] backdrop-blur rounded-xl p-4">
+                    <div className="flex items-start justify-between gap-3">
+                      {/* Icon */}
+                      <div className="flex-shrink-0 w-10 h-10 rounded-lg bg-gradient-to-br from-[#B99A4F] to-[#1d375f] flex items-center justify-center text-white shadow-lg">
+                        {getIcon(i)}
+                      </div>
+
+                      {/* Content */}
+                      <div className="flex-1 min-w-0">
+                        <h3 className="text-base font-bold text-[#1d375f] truncate mb-1">
+                          {p.name}
+                        </h3>
+                        <div className="flex items-center gap-1.5 mb-2">
+                          <Check className="w-3 h-3 text-[#B99A4F] flex-shrink-0" />
+                          <span className="text-xs text-gray-600 truncate">{p.plan}</span>
+                        </div>
+                      </div>
+
+                      {/* Price badge */}
+                      <div className="flex-shrink-0 bg-gradient-to-r from-[#B99A4F] to-[#1d375f] px-3 py-1.5 rounded-lg">
+                        <div className="text-sm font-bold text-white whitespace-nowrap">{p.price} AED</div>
+                      </div>
+                    </div>
+
+                    {/* Click hint */}
+                    <div className="mt-2 flex items-center justify-center">
+                      <span className="text-xs text-gray-500 bg-gray-100 px-2 py-1 rounded-full">
+                        Click to view details
+                      </span>
+                    </div>
+
+                    {/* Bottom accent line */}
+                    <div className="mt-3 h-0.5 bg-gradient-to-r from-[#B99A4F] via-[#8B7355] to-[#1d375f] rounded-full opacity-50 group-hover:opacity-100 transition-opacity" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+
           <div ref={messagesEndRef} />
         </div>
-
-        
-
 
         {/* Bottom Bar */}
         <motion.div
@@ -856,7 +1158,7 @@ const loadChatHistory = async () => {
               label={
                 currentStep === "awaiting_id_frontside" || currentStep === "q3" || currentStep === "start"
                   ? "Upload Emirates ID Front"
-                  : currentStep === "awaiting_id_backside"
+                  : currentStep === ""
                     ? "Upload Emirates ID Back"
                     : "Attach File"
               }
@@ -868,7 +1170,7 @@ const loadChatHistory = async () => {
                 disabled={isProcessing}
                 className={`p-2 md:p-3 rounded-xl transition-all shadow-sm ${
                   currentStep === "awaiting_id_frontside" ||
-                  currentStep === "awaiting_id_backside" ||
+                  // currentStep === "awaiting_id_backside" ||
                   currentStep === "q3" ||
                   currentStep === "start"
                     ? "bg-gradient-to-r from-emerald-500 to-teal-600 text-white hover:from-emerald-600 hover:to-teal-700"
